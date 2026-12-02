@@ -2,7 +2,8 @@
 
 How late is Calgary Transit, really? This project pulls Calgary Transit's real-time GPS feed every 30
 seconds, compares each bus and train against the published schedule, and works out how late it was at
-every stop. Everything after ingestion runs on Databricks.
+every stop. Everything after ingestion runs on Databricks. On top of the finished tables sits a small AI
+agent that answers questions about the data in plain English.
 
 ![Dashboard](docs/dashboard.png)
 
@@ -31,6 +32,9 @@ Silver   cleaned vehicle positions (+ quarantine), latest stop predictions (MERG
         v
 Gold     fact_stop_event, fact_trip_summary, route/stop/date/time dimensions,
          dashboard aggregates, data quality results
+        |
+        v
+Agent    plain-English question -> LLM writes read-only Spark SQL -> answer from the Gold tables
 ```
 
 An hourly Databricks job runs the five notebooks in order. The poller runs outside Databricks because
@@ -81,6 +85,74 @@ makes reruns safe.
 A small star schema (`fact_stop_event` at one row per trip per stop, plus route, stop, date and time
 dimensions) and pre-aggregated tables for the dashboard.
 
+## Ask it questions (the agent)
+
+The dashboard answers the questions I thought of. The agent answers the ones I didn't. You type a
+question like "Which 5 routes had the worst average delay?" and it works out the SQL, runs it on the
+Gold tables, and replies with the numbers and the table it used.
+
+```
+Which 5 routes had the worst average delay?
+
+[step 1] list_tables
+[step 2] run_sql
+
+| Route | Avg Delay (min) |
+|-------|-----------------|
+| 151   | 12.42           |
+| 152   | 10.49           |
+| 131   | 10.13           |
+| 699   | 9.57            |
+| 414   | 9.41            |
+
+Source: workspace.transit_gold.agg_route_scorecard
+```
+
+### How it works
+
+It's a plain Python loop with no agent framework, so every step is visible:
+
+1. The question goes to the model along with two tools.
+2. The model picks a tool. `list_tables` returns every Gold table with its columns. `run_sql` runs one
+   Spark SQL query.
+3. My code runs the tool and sends the result back to the model.
+4. The model either calls another tool or writes the final answer. The loop stops there.
+
+The model is GPT-OSS 120B, hosted by Databricks and called through the workspace's OpenAI-compatible
+client, so the notebook needs no outside account or API key. The loop doesn't depend on the model: the
+same code works with any model in the workspace that has tool calling turned on.
+
+### Guardrails
+
+The model writes the SQL, so the code decides what is allowed to run:
+
+- **Read-only.** One statement only, and it has to start with `SELECT` or `WITH`. Words like `DROP`,
+  `DELETE`, `UPDATE` and `INSERT` are rejected, even if they appear inside a longer query.
+- **Row limit.** Every query is wrapped in a `LIMIT 200`, so the model can't pull a whole fact table into
+  its context.
+- **Step cap.** At most 6 tool calls per question, so it can't loop forever.
+- **Errors go back to the model.** If the SQL fails or is rejected, the model sees the message and gets
+  to fix the query and retry. Most mistakes are fixed this way without me doing anything.
+
+### Evaluation
+
+To see how good it really is, I wrote 20 questions. Each one has a "truth" SQL query that I can read and
+trust. The test runs the agent, then checks that the values from the truth query appear in its answer.
+Whole numbers have to match exactly; decimals can be off by 0.06.
+
+| Level | Count | Examples |
+|---|---|---|
+| Easy | 6 | one table, one number or name: "How many stops are in dim_stop?" |
+| Medium | 8 | filters, grouping, ordering: "Among stops with at least 500 arrivals, which has the highest average delay?" |
+| Harder | 6 | joins and thresholds: "What is the full name of the route with the highest average delay?" |
+
+**Result: 20 of 20 correct.** The automatic check first scored 18 of 20. I read the two "failures" by hand
+and both answers were right (see below).
+
+This is a small test that I wrote myself, so treat the score with care. Most questions are
+single-table lookups, the questions name the tables fairly clearly, and I haven't tried vague or
+multi-step questions yet. The agent also only reads the Gold schema.
+
 ## Things that broke along the way
 
 - **The documented feed URL is dead.** Every GTFS directory I checked lists
@@ -96,6 +168,13 @@ dimensions) and pre-aggregated tables for the dashboard.
   of the road), which showed up as arrivals 30-50 minutes early. Geo matches now have to fall within
   20 minutes early to 90 minutes late of the scheduled time.
 - **Spark won't nest `explode()` inside arithmetic**, which my first version of the grid join did.
+- **Correct answers marked wrong.** Two evaluation questions asked for a date. The model wrote the dates
+  with a non-breaking hyphen (a look-alike of `-`), so my plain text match missed them. The agent was
+  right and my checker was wrong. The checker now swaps those characters for a normal hyphen before
+  comparing, and also accepts forms like "November 30, 2026".
+- **Looking in the wrong catalog.** On Free Edition my own tables are in the `workspace` catalog, not
+  `main`. `main` only held a demo schema, so the agent had nothing to query until I pointed it at
+  `workspace.transit_gold`.
 
 ## Data quality
 
@@ -132,20 +211,36 @@ Create the schemas and Volume by running `notebooks/00_setup.sql`, then:
 There's also a `databricks.yml` if you'd rather deploy with Asset Bundles. Dashboard queries are in
 `dashboards/dashboard_queries.sql`.
 
+### Running the agent
+
+Once the Gold tables exist, the agent runs inside Databricks, so there is nothing to install on your
+machine and no API key to set.
+
+1. Import `notebooks/transit_agent.py` into your workspace (Workspace, three dots, Import).
+2. In the first settings cell, set `CATALOG` and `SCHEMA` to where your Gold tables live
+   (`workspace` and `transit_gold` here).
+3. Run the cells from the top. The model cell tests the connection and prints which model it is using.
+4. Ask a question: `print(ask("Which routes were late yesterday?"))`
+5. To run the evaluation, run the last cell. It takes about three minutes and prints the score and any
+   failures.
+
+The model has to support tool calling. In your workspace, AI Gateway lists which models do.
+
 ## Layout
 
 ```
 poller/       real-time ingestion (runs on any machine with Python)
-notebooks/    the Databricks pipeline, 00 to 06, plus shared config
+notebooks/    the Databricks pipeline (00 to 06), shared config, and the agent notebook (transit_agent)
 tools/        scripts that deploy notebooks and create the job through the REST API
 dashboards/   SQL behind the dashboard
-docs/         screenshot and notes
+docs/         screenshots and notes
 ```
 
 ## Stack
 
 Databricks (serverless, Unity Catalog), Delta Lake, PySpark, Structured Streaming, Auto Loader,
-Spark SQL, Lakeflow Jobs, AI/BI dashboards, Python, Protocol Buffers.
+Spark SQL, Lakeflow Jobs, AI/BI dashboards, Python, Protocol Buffers, LLM tool calling (GPT-OSS 120B on
+Databricks model serving).
 
 Data from City of Calgary Open Data under the Open Government Licence – City of Calgary. Not affiliated
 with Calgary Transit.
